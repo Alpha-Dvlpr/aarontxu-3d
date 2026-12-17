@@ -342,6 +342,86 @@ describe('admin order deletion', () => {
         assert.equal((await patch({ deadline: null })).status, 200);
         assert.deepEqual(row(), { status: 'in_progress', paid_cents: 500, notes: 'Figura 57', deadline: null });
     });
+    it('edits open sale items and shipping, keeps historical prices and reconciles figure numbers', async () => {
+        const DB = sqliteDb(), send = (path, method, body) => worker.fetch(new Request(`${origin}${path}`, { method, body: body && JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, DB });
+        DB.raw.exec(`INSERT INTO customers (id, name, instagram) VALUES (1, 'Ana', 'ana');
+            INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents) VALUES (1, 1, '2026-11-02', 'in_progress', 0, 0);
+            INSERT INTO sale_items (sale_id, product_id, name, quantity, unit_cents) VALUES (1, 'PROD_01/1-persona', 'Nombre histórico', 2, 2000);
+            INSERT INTO figure_numbers (series, number, sale_id) VALUES ('one', 60, 1), ('one', 61, 1);`);
+        assert.equal((await send('/api/admin/sales/1', 'PATCH', { shippingCents: 450, items: [{ productId: 'PROD_01/1-persona', name: 'Nombre histórico', quantity: 1, unitCents: 2000 }, { productId: 'PROD_01:vehiculo', name: 'Funko (extra: vehículo grande)', quantity: 1, unitCents: 2500 }] })).status, 200);
+        assert.deepEqual(DB.raw.prepare('SELECT product_id, name, quantity, unit_cents FROM sale_items ORDER BY id').all().map(row => ({ ...row })), [{ product_id: 'PROD_01/1-persona', name: 'Nombre histórico', quantity: 1, unit_cents: 2000 }, { product_id: 'PROD_01', name: 'Funko (extra: vehículo grande)', quantity: 1, unit_cents: 2500 }]);
+        assert.equal(DB.raw.prepare('SELECT shipping_cents FROM sales WHERE id=1').get().shipping_cents, 450);
+        assert.deepEqual(DB.raw.prepare('SELECT series, number FROM figure_numbers WHERE sale_id=1').all().map(row => ({ ...row })), [{ series: 'one', number: 60 }]);
+        assert.equal((await send('/api/admin/sales/1', 'PATCH', { items: [{ productId: 'PROD_99', name: 'Falso', quantity: 1, unitCents: 1 }] })).status, 400);
+    });
+    it('merges sales through 30 days, including a 19-day extension, but rejects older sales', async () => {
+        const DB = sqliteDb(), send = (path, body) => worker.fetch(new Request(`${origin}${path}`, { method: 'POST', body: JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, DB });
+        DB.raw.exec(`INSERT INTO customers (id, name, instagram) VALUES (1, 'Ana', 'ana');
+            INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents, notes, created_at) VALUES (1, 1, '2026-11-02', 'in_progress', 100, 500, 'Principal', '2026-11-01T10:00:00.000Z'), (2, 1, '2026-11-03', 'pending_shipping', 200, 750, 'Ampliación', '2026-11-20T10:00:00.000Z');
+            INSERT INTO sale_items (sale_id, product_id, name, quantity, unit_cents) VALUES (1, 'PROD_01', 'Funko', 1, 2000), (2, 'PROD_02', 'Consulta', 1, 1200);
+            INSERT INTO figure_numbers (series, number, sale_id) VALUES ('one', 70, 2);
+            INSERT INTO orders (id, order_number, request_key, request_hash, access_key_hash, total_cents, items_json, expires_at, sale_id) VALUES (7, 'P-20261102/1', 'k', 'h', 'a', 0, '[]', datetime('now', '+1 day'), 2);`);
+        const response = await send('/api/admin/sales/1/merge', { sourceId: 2, shippingCents: 450, status: 'pending_shipping' });
+        assert.equal(response.status, 200, await response.clone().text());
+        assert.deepEqual({ ...DB.raw.prepare('SELECT shipping_cents, paid_cents, status, notes FROM sales WHERE id=1').get() }, { shipping_cents: 450, paid_cents: 1250, status: 'pending_shipping', notes: 'Venta 1: Principal\nVenta 2 (fusionada): Ampliación' });
+        assert.equal(DB.raw.prepare('SELECT COUNT(*) AS count FROM sales').get().count, 1);
+        assert.equal(DB.raw.prepare('SELECT COUNT(*) AS count FROM sale_items WHERE sale_id=1').get().count, 2);
+        assert.equal(DB.raw.prepare('SELECT sale_id FROM figure_numbers WHERE number=70').get().sale_id, 1);
+        assert.equal(DB.raw.prepare('SELECT sale_id FROM orders WHERE id=7').get().sale_id, 1);
+        const rejected = await send('/api/admin/sales/1/merge', { sourceId: 99, shippingCents: 0, status: 'in_progress' });
+        assert.equal(rejected.status, 404);
+        DB.raw.exec("INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents, created_at) VALUES (3, 1, '2026-12-01', 'in_progress', 0, 0, '2026-12-01T10:00:00.000Z')");
+        assert.equal((await send('/api/admin/sales/1/merge', { sourceId: 3, shippingCents: 0, status: 'in_progress' })).status, 200);
+        DB.raw.exec("INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents, created_at) VALUES (4, 1, '2026-12-02', 'in_progress', 0, 0, '2026-12-02T10:00:00.000Z')");
+        assert.equal((await send('/api/admin/sales/1/merge', { sourceId: 4, shippingCents: 0, status: 'in_progress' })).status, 409);
+    });
+    it('merges a selected group atomically into its oldest sale with editable fields, summed payments and duplicate figure numbers', async () => {
+        const DB = sqliteDb(), send = body => worker.fetch(new Request(`${origin}/api/admin/sales/2/merge`, { method: 'POST', body: JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, DB });
+        DB.raw.exec(`INSERT INTO customers (id, name, instagram) VALUES (1, 'Ana', 'ana');
+            INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents, notes, created_at) VALUES
+                (1, 1, '2026-11-01', 'in_progress', 100, 100, 'Primera', '2026-11-01T10:00:00.000Z'),
+                (2, 1, '2026-11-02', 'in_progress', 200, 200, 'Segunda', '2026-11-02T10:00:00.000Z'),
+                (3, 1, '2026-11-03', 'pending_shipping', 300, 300, 'Tercera', '2026-11-03T10:00:00.000Z');
+            INSERT INTO sale_items (sale_id, product_id, name, quantity, unit_cents) VALUES (1, 'PROD_01', 'Funko', 1, 2000), (2, 'PROD_02', 'Consulta', 1, 1200), (3, 'PROD_01', 'Funko', 2, 2000);
+            INSERT INTO figure_numbers (series, number, sale_id) VALUES ('one', 57, 1), ('one', 57, 2), ('two', 8, 3);
+            INSERT INTO orders (id, order_number, request_key, request_hash, access_key_hash, total_cents, items_json, expires_at, sale_id) VALUES (7, 'P-20261102/1', 'k', 'h', 'a', 0, '[]', datetime('now', '+1 day'), 3);`);
+        const [figure1, figure2, figure3] = DB.raw.prepare('SELECT id FROM figure_numbers WHERE sale_id IS NOT NULL ORDER BY id').all().map(row => row.id);
+        const response = await send({ saleIds: [3, 2, 1], shippingCents: 450, status: 'pending_shipping', notes: 'Notas revisadas', deadline: '2026-12-01', items: [{ productId: 'PROD_01', name: 'Funko', quantity: 3, unitCents: 2000 }], figures: [{ id: figure1, number: 58 }, { id: figure2, number: 57 }, { id: figure3, number: 9 }] });
+        assert.equal(response.status, 200, await response.clone().text());
+        assert.deepEqual({ ...DB.raw.prepare('SELECT id, shipping_cents, paid_cents, status, notes, deadline FROM sales').get() }, { id: 1, shipping_cents: 450, paid_cents: 600, status: 'pending_shipping', notes: 'Notas revisadas', deadline: '2026-12-01' });
+        assert.deepEqual(DB.raw.prepare('SELECT product_id, name, quantity, unit_cents FROM sale_items WHERE sale_id=1').all().map(row => ({ ...row })), [{ product_id: 'PROD_01', name: 'Funko', quantity: 3, unit_cents: 2000 }]);
+        assert.deepEqual(DB.raw.prepare('SELECT id, series, number FROM figure_numbers WHERE sale_id=1 ORDER BY id').all().map(row => ({ ...row })), [{ id: figure1, series: 'one', number: 58 }, { id: figure2, series: 'one', number: 57 }, { id: figure3, series: 'two', number: 9 }]);
+        assert.equal(DB.raw.prepare('SELECT sale_id FROM orders WHERE id=7').get().sale_id, 1);
+        assert.equal((await send({ saleIds: [2, 99], shippingCents: 0, status: 'in_progress', notes: '', deadline: null, items: [{ productId: 'PROD_01', name: 'Funko', quantity: 1, unitCents: 2000 }], figures: [] })).status, 404);
+    });
+    it('merges large batches and reprices lines with extras, and says which field is wrong', async () => {
+        const DB = sqliteDb(), send = changes => worker.fetch(new Request(`${origin}/api/admin/sales/1/merge`, { method: 'POST', body: JSON.stringify({ saleIds: [1, 2], shippingCents: 0, status: 'in_progress', notes: '', deadline: null, figures: [], ...changes }), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, DB });
+        DB.raw.exec(`INSERT INTO customers (id, name, instagram) VALUES (1, 'Ana', 'ana');
+            INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents, created_at) VALUES (1, 1, '2026-11-01', 'in_progress', 0, 0, '2026-11-01T10:00:00.000Z'), (2, 1, '2026-11-02', 'in_progress', 0, 0, '2026-11-02T10:00:00.000Z');
+            INSERT INTO sale_items (sale_id, product_id, name, quantity, unit_cents) VALUES (1, 'PROD_02', 'Nombre antiguo', 1, 9000), (2, 'PROD_01', 'Funko (extra: vehículo grande)', 1, 2500);`);
+        const line = { productId: 'PROD_02', name: 'Nombre antiguo', quantity: 180, unitCents: 60 }, extra = { productId: 'PROD_01', name: 'Funko (extra: vehículo grande)', quantity: 1, unitCents: 2000 };
+        for (const [changes, message] of [[{ items: [{ ...line, quantity: 10000 }] }, /cantidad/], [{ items: [{ ...line, unitCents: -1 }] }, /precio por unidad/], [{ items: [{ ...line, name: 'Falso' }] }, /catálogo/], [{ items: [] }, /entre 1 y 30 artículos/], [{ items: [line], notes: 'a'.repeat(1001) }, /notas/], [{ items: [line], shippingCents: -1 }, /envío/], [{ items: [line], deadline: '2026-02-31' }, /fecha límite/]]) {
+            const response = await send(changes);
+            assert.equal(response.status, 400);
+            assert.match((await response.json()).error, message);
+        }
+        assert.equal((await send({ items: [line, extra] })).status, 200);
+        assert.deepEqual(DB.raw.prepare('SELECT quantity, unit_cents FROM sale_items WHERE sale_id = 1 ORDER BY id').all().map(row => ({ ...row })), [{ quantity: 180, unit_cents: 60 }, { quantity: 1, unit_cents: 2000 }]);
+    });
+    it('merges sales in any status, also delivered and paid, but never anonymised ones', async () => {
+        const DB = sqliteDb(), send = body => worker.fetch(new Request(`${origin}/api/admin/sales/1/merge`, { method: 'POST', body: JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, DB });
+        DB.raw.exec(`INSERT INTO customers (id, name, instagram) VALUES (1, 'Ana', 'ana');
+            INSERT INTO sales (id, customer_id, sale_date, status, shipping_cents, paid_cents, created_at) VALUES
+                (1, 1, '2026-11-01', 'delivered', 0, 2000, '2026-11-01T10:00:00.000Z'),
+                (2, 1, '2026-11-02', 'delivered', 0, 1200, '2026-11-02T10:00:00.000Z'),
+                (3, 1, '2026-11-03', 'cancelled', 0, 0, '2026-11-03T10:00:00.000Z'),
+                (4, 1, '2026-11-04', 'delivered', 0, 500, '2026-11-04T10:00:00.000Z');
+            INSERT INTO sale_items (sale_id, product_id, name, quantity, unit_cents) VALUES (1, 'PROD_01', 'Funko', 1, 2000), (2, 'PROD_02', 'Consulta', 1, 1200), (3, 'PROD_02', 'Consulta', 1, 1200), (4, '', 'Anonimizada', 1, 500);`);
+        assert.equal((await send({ sourceId: 4, shippingCents: 0, status: 'delivered' })).status, 409);
+        assert.equal((await send({ sourceId: 2, shippingCents: 0, status: 'otro' })).status, 400);
+        for (const sourceId of [2, 3]) assert.equal((await send({ sourceId, shippingCents: 0, status: 'delivered' })).status, 200);
+        assert.deepEqual(DB.raw.prepare('SELECT id, status, paid_cents FROM sales ORDER BY id').all().map(row => ({ ...row })), [{ id: 1, status: 'delivered', paid_cents: 3200 }, { id: 4, status: 'delivered', paid_cents: 500 }]);
+    });
     it('passes a web order to sales once, in progress, with the agreed prices and the same customer checks', async () => {
         const DB = sqliteDb(), send = (path, method, body) => worker.fetch(new Request(`${origin}${path}`, { method, body: body && JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, DB });
         const { items } = priceOrder([{ id: 'PROD_01:vehiculo', quantity: 2 }, { id: 'PROD_02', quantity: 1 }], catalog);
@@ -374,6 +454,13 @@ describe('admin order deletion', () => {
         assert.match(home, /id="global-total"[\s\S]*id="pending-total"[\s\S]*id="unassigned-total"[\s\S]*\/api\/admin\/summary/);
         assert.match(orders, /id="orders"/);
         assert.match(orders, /href="\/admin"/);
+        assert.match(others[0], /class="primary" type="button">Fusionar ventas<\/button>[\s\S]*id="cancel-selection"[\s\S]*id="review-merge"/);
+        assert.match(others[0], /id="paid-preview"[\s\S]*id="confirm-merge"/);
+        assert.match(others[0], /<h3 id="merge-title">Fusión de ventas<\/h3>/);
+        assert.match(others[0], /choose\.className='sale-select'[\s\S]*numberCell\.append\(choose\)/);
+        assert.match(others[0], /detail-line-field','Cantidad'[\s\S]*detail-line-field','Precio por unidad/);
+        assert.match(others[0], /items\.hidden=editable/);
+        assert.match(others[0], /#merge-fields\{margin-top:1\.5rem\}/);
         // Each page's inline script must parse.
         for (const html of [home, orders, ...others]) new Function(html.split('<script>').pop().split('</script>')[0]);
     });
