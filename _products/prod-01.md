@@ -74,4 +74,7 @@ images:
 - "/img/products/PROD_01/25.jpg"
 - "/img/products/PROD_01/26.jpg"
 - "/img/products/PROD_01/27.jpg"
+- "/img/products/PROD_01/29.jpg"
+- "/img/products/PROD_01/30.jpg"
+- "/img/products/PROD_01/31.jpg"
 ---

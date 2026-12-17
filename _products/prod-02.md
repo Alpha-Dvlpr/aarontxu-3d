@@ -18,4 +18,6 @@ images:
 - "/img/products/PROD_02/1.jpg"
 - "/img/products/PROD_02/2.jpg"
 - "/img/products/PROD_02/3.jpg"
+- "/img/products/PROD_02/4.jpg"
+- "/img/products/PROD_02/5.jpg"
 ---
