@@ -219,7 +219,13 @@ function initializeProductCart() {
                 const label = extra.nextElementSibling;
                 if (price > 0 && label) label.textContent = label.textContent.replace(/\(\+[^()]*\)$/, `(+${formatCurrency(price)})`);
             });
-            if (!optionSelect || optionSelect.value) showPrice();
+            if (!optionSelect || optionSelect.value) {
+                showPrice();
+                return;
+            }
+            // No option chosen yet: «Desde» the cheapest option, with its discount.
+            const prices = Array.from(optionSelect.querySelectorAll('option[value]:not([value=""])'), option => catalog?.[`${baseId}/${option.value}`]?.price).filter(Number.isFinite);
+            if (priceOutput && prices.length) priceOutput.textContent = `Desde ${formatCurrency(Math.min(...prices))}`;
         });
 
         // Products with options: each option is its own catalog entry («PROD_XX/option»), so the card takes its id, name, price and image.
@@ -239,8 +245,9 @@ function initializeProductCart() {
                 });
                 card.querySelector('[data-quantity-group]').hidden = false;
                 addButton.disabled = false;
-                priceOutput.classList.remove('text-lg');
                 showPrice();
+                // The product page gallery follows the option, if a group is linked to it.
+                window.dispatchEvent(new CustomEvent('product-option', { detail: option.value }));
             };
             optionSelect.addEventListener('change', applyOption);
             applyOption(); // The browser may restore the choice when going back to the page.
@@ -664,6 +671,13 @@ async function initializeGalleryFilters() {
         photos.forEach(photo => { photo.hidden = images !== null && !images.includes(photo.dataset.imagePath); });
     });
     controls.hidden = false;
+    // Choosing an option in the buy card shows its linked group, or everything if it has none; the visitor can still pick another filter.
+    const buttons = controls.querySelectorAll('button');
+    const follow = optionId => { buttons[groups.findIndex(group => group.option === optionId) + 1].click(); };
+    window.addEventListener('product-option', event => follow(event.detail));
+    // The option may have been chosen, or restored by the browser, before the groups arrived.
+    const chosen = document.querySelector('[data-product-option]')?.value;
+    if (chosen) follow(chosen);
 }
 
 function initializeImageModal() {

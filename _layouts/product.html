@@ -43,8 +43,11 @@ layout: default
             {% for image in product.images %}
             {% assign size = site.data.image_sizes[image] %}
             {% capture image_alt %}{{ product_name }}, foto {{ forloop.index }} de {{ product.images.size }}{% endcapture %}
+            {% comment %}La miniatura WebP (tools/thumbnails.py, la genera una Action al subir fotos); mientras no exista, la foto entera. El visor siempre abre la foto entera.{% endcomment %}
+            {% assign thumb = image | split: '.' | pop | join: '.' | replace_first: '/img/products/', '/img/thumbs/products/' | append: '.webp' %}
+            {% assign thumb_file = site.static_files | where: "path", thumb | first %}
             <button class="aspect-square cursor-zoom-in overflow-hidden rounded-xl bg-fill" type="button" data-image-path="{{ image | escape }}" data-image-src="{{ image | relative_url }}" data-image-alt="{{ image_alt | escape }}" aria-label="Ampliar {{ image_alt | escape }}">
-                <img class="h-full w-full select-none object-cover transition hover:scale-105" draggable="false" src="{{ image | relative_url }}" alt="{{ image_alt | escape }}" width="{{ size[0] | default: 800 }}" height="{{ size[1] | default: 800 }}" {% if forloop.first %}loading="eager" fetchpriority="high"{% else %}loading="lazy"{% endif %} decoding="async">
+                <img class="h-full w-full select-none object-cover transition hover:scale-105" draggable="false" src="{% if thumb_file %}{{ thumb | relative_url }}{% else %}{{ image | relative_url }}{% endif %}" alt="{{ image_alt | escape }}" width="{{ size[0] | default: 800 }}" height="{{ size[1] | default: 800 }}" {% if forloop.first %}loading="eager" fetchpriority="high"{% else %}loading="lazy"{% endif %} decoding="async">
             </button>
             {% endfor %}
         </div>

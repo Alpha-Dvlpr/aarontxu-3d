@@ -14,7 +14,11 @@ Con opciones, el precio, la cantidad y el botón esperan a que se elija una; cad
     {% assign price_cents = price_in_cents | modulo: 100 %}
     <div class="flex flex-wrap items-center justify-between gap-3">
         {% if product.options %}
-        <p class="text-2xl font-bold text-ink"><span class="text-sm font-medium text-muted">Precio:</span> <span class="text-lg" data-product-price-output>Selecciona una opción</span></p>
+        {% comment %}Hasta que se elige una opción, el precio más bajo de todas; script.js lo rebaja si hay descuentos.{% endcomment %}
+        {% assign lowest_price = product.options | map: "price" | sort | first %}
+        {% assign lowest_in_cents = lowest_price | times: 100 | round %}
+        {% assign lowest_cents = lowest_in_cents | modulo: 100 %}
+        <p class="text-2xl font-bold text-ink"><span class="text-sm font-medium text-muted">Precio:</span> <span data-product-price-output>Desde {{ lowest_in_cents | divided_by: 100 }},{% if lowest_cents < 10 %}0{% endif %}{{ lowest_cents }} €</span></p>
         <label class="sr-only" for="option-{{ product.product_id | escape }}">Opción de {{ product_name | escape }}</label>
         {% comment %}Sin el aspecto nativo, para que vaya con el resto de la tarjeta; text-base evita que iOS haga zoom al tocarlo. Mientras no hay opción (required sin valor) el texto va atenuado.{% endcomment %}
         <div class="relative w-full">

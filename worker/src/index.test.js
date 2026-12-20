@@ -29,11 +29,14 @@ const catalog = {
     'PROD_01/mascota': { name: 'Cabezón – Mascota (por animal)', price: 20, priceLabel: '', extras: {} }
 };
 
-const gallery = { PROD_01: { name: 'Cabezón', images: ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg', '/img/PROD_01/3.jpg', '/img/PROD_01/4.jpg'] }, PROD_05: { name: 'Animales', images: ['/img/PROD_05/1.jpg'] } };
+const gallery = { PROD_01: { name: 'Cabezón', images: ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg', '/img/PROD_01/3.jpg', '/img/PROD_01/4.jpg'], options: [{ id: '1-persona', label: '1 persona' }, { id: '2-personas', label: '2 personas' }] }, PROD_05: { name: 'Animales', images: ['/img/PROD_05/1.jpg'], options: [] } };
 
 describe('parseGalleryGroup', () => {
     it('takes a name and some photos of the product page, each once', () => {
-        assert.deepEqual(parseGalleryGroup({ productId: 'PROD_01', label: ' 2 personas ', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/1.jpg'] }, gallery), { productId: 'PROD_01', label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/1.jpg'] });
+        assert.deepEqual(parseGalleryGroup({ productId: 'PROD_01', label: ' 2 personas ', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/1.jpg'] }, gallery), { productId: 'PROD_01', label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/1.jpg'], optionId: null });
+        assert.equal(parseGalleryGroup({ productId: 'PROD_01', label: 'x', images: ['/img/PROD_01/1.jpg'], optionId: '2-personas' }, gallery).optionId, '2-personas');
+        for (const optionId of ['3-personas', '']) assert.throws(() => parseGalleryGroup({ productId: 'PROD_01', label: 'x', images: ['/img/PROD_01/1.jpg'], optionId }, gallery), { message: 'invalid_gallery_option' });
+        assert.throws(() => parseGalleryGroup({ productId: 'PROD_05', label: 'x', images: ['/img/PROD_05/1.jpg'], optionId: '1-persona' }, gallery), { message: 'invalid_gallery_option' });
         for (const [body, error] of [[{ productId: 'PROD_99', label: 'x', images: ['/img/PROD_01/1.jpg'] }, 'invalid_gallery_product'], [{ productId: 'PROD_01', label: ' ', images: ['/img/PROD_01/1.jpg'] }, 'invalid_gallery_label'], [{ productId: 'PROD_01', label: 'x'.repeat(61), images: ['/img/PROD_01/1.jpg'] }, 'invalid_gallery_label'],
             [{ productId: 'PROD_01', label: 'x', images: [] }, 'invalid_gallery_images'], [{ productId: 'PROD_01', label: 'x', images: ['/img/PROD_05/1.jpg'] }, 'invalid_gallery_images'], [{ productId: 'PROD_01', label: 'x', images: ['/img/PROD_01/1.jpg', '/img/PROD_01/1.jpg'] }, 'invalid_gallery_images']]) {
             assert.throws(() => parseGalleryGroup(body, gallery), { message: error });
@@ -528,28 +531,33 @@ describe('admin order deletion', () => {
     it('groups the photos of a product, each photo in one group only, and gives the web only the groups with photos', async () => {
         const DB = sqliteDb();
         const send = async (path, method = 'GET', body) => worker.fetch(new Request(`${origin}${path}`, { method, body: body && JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, CATALOG_URL: 'https://shop.test/catalog.json', DB });
-        const create = (label, images, productId = 'PROD_01') => send('/api/admin/gallery', 'POST', { productId, label, images });
-        const one = await create('1 persona', ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg']);
+        const create = (label, images, productId = 'PROD_01', optionId) => send('/api/admin/gallery', 'POST', { productId, label, images, optionId });
+        const one = await create('1 persona', ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg'], 'PROD_01', '1-persona');
         assert.equal(one.status, 201);
         const { id } = await one.json();
         const taken = await create('2 personas', ['/img/PROD_01/2.jpg', '/img/PROD_01/3.jpg']);
         assert.equal(taken.status, 409);
         assert.match((await taken.json()).error, /2\.jpg \(en «1 persona»\)/);
         assert.equal((await create('1 PERSONA', ['/img/PROD_01/3.jpg'])).status, 409);
-        assert.equal((await create('2 personas', ['/img/PROD_01/3.jpg'])).status, 201);
+        // One group per purchase option.
+        const sameOption = await create('Otra', ['/img/PROD_01/4.jpg'], 'PROD_01', '1-persona');
+        assert.equal(sameOption.status, 409);
+        assert.match((await sameOption.json()).error, /enlazada al grupo «1 persona»/);
+        assert.equal((await create('2 personas', ['/img/PROD_01/3.jpg'], 'PROD_01', '2-personas')).status, 201);
         // The same name in another product is fine.
         assert.equal((await create('1 persona', ['/img/PROD_05/1.jpg'], 'PROD_05')).status, 201);
         const list = await (await send('/api/admin/gallery')).json();
         assert.equal(list.site, 'https://shop.test');
         assert.deepEqual(list.products, gallery);
-        assert.deepEqual(list.groups.map(group => [group.product_id, group.label, group.images]), [['PROD_01', '1 persona', ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg']], ['PROD_01', '2 personas', ['/img/PROD_01/3.jpg']], ['PROD_05', '1 persona', ['/img/PROD_05/1.jpg']]]);
+        assert.deepEqual(list.groups.map(group => [group.product_id, group.label, group.option_id, group.images]), [['PROD_01', '1 persona', '1-persona', ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg']], ['PROD_01', '2 personas', '2-personas', ['/img/PROD_01/3.jpg']], ['PROD_05', '1 persona', null, ['/img/PROD_05/1.jpg']]]);
         // Editing replaces the photos, so 2.jpg is free again for the other group.
-        assert.equal((await send(`/api/admin/gallery/${id}`, 'PATCH', { label: '1 persona', images: ['/img/PROD_01/1.jpg'] })).status, 200);
-        assert.equal((await send(`/api/admin/gallery/${id + 1}`, 'PATCH', { label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'] })).status, 200);
+        assert.equal((await send(`/api/admin/gallery/${id}`, 'PATCH', { label: '1 persona', images: ['/img/PROD_01/1.jpg'], optionId: '1-persona' })).status, 200);
+        assert.equal((await send(`/api/admin/gallery/${id + 1}`, 'PATCH', { label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'], optionId: '1-persona' })).status, 409);
+        assert.equal((await send(`/api/admin/gallery/${id + 1}`, 'PATCH', { label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'], optionId: '2-personas' })).status, 200);
         assert.equal((await send(`/api/admin/gallery/${id}`, 'PATCH', { label: '2 personas', images: ['/img/PROD_01/1.jpg'] })).status, 409);
         const web = await worker.fetch(new Request(`${origin}/api/gallery/PROD_01`), { ...env, DB });
         assert.equal(web.headers.get('cache-control'), 'public, max-age=60');
-        assert.deepEqual((await web.json()).groups, [{ label: '1 persona', images: ['/img/PROD_01/1.jpg'] }, { label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'] }]);
+        assert.deepEqual((await web.json()).groups, [{ label: '1 persona', option: '1-persona', images: ['/img/PROD_01/1.jpg'] }, { label: '2 personas', option: '2-personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'] }]);
         assert.equal((await send(`/api/admin/gallery/${id}`, 'DELETE')).status, 200);
         assert.equal((await send(`/api/admin/gallery/${id}`, 'DELETE')).status, 404);
         assert.equal(DB.raw.prepare("SELECT COUNT(*) AS n FROM gallery_images WHERE image = '/img/PROD_01/1.jpg'").get().n, 0);

@@ -25,3 +25,4 @@ exclude:
   - graft
   - README.md
   - tailwind.config.js
+  - tools
