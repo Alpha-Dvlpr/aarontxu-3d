@@ -610,9 +610,18 @@ function initializeProductFilters() {
     if (!controls || cards.length === 0) return;
 
     const categories = new Map(cards.map(card => [card.dataset.category, card.dataset.categoryName]));
-    const filters = [['all', 'Ver todo'], ...categories.entries()];
+    addFilterButtons(controls, [['all', 'Ver todo'], ...categories.entries()], id => {
+        cards.forEach(card => {
+            const shouldHide = id !== 'all' && card.dataset.category !== id;
+            card.hidden = false;
+            card.classList.toggle('hidden', shouldHide);
+        });
+    });
+}
 
-    filters.forEach(([id, label], index) => {
+// The filter buttons of the catalog and of the product gallery: the first one starts pressed, and only one is pressed at a time.
+function addFilterButtons(controls, filters, onSelect) {
+    filters.forEach(([value, label], index) => {
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = label;
@@ -620,11 +629,7 @@ function initializeProductFilters() {
         button.setAttribute('aria-pressed', String(index === 0));
         button.classList.add(...(index === 0 ? ['bg-brand', 'text-brand-on'] : ['bg-fill', 'text-ink']));
         button.addEventListener('click', () => {
-            cards.forEach(card => {
-                const shouldHide = id !== 'all' && card.dataset.category !== id;
-                card.hidden = false;
-                card.classList.toggle('hidden', shouldHide);
-            });
+            onSelect(value);
             controls.querySelectorAll('button').forEach(filterButton => {
                 const selected = filterButton === button;
                 filterButton.setAttribute('aria-pressed', String(selected));
@@ -638,6 +643,29 @@ function initializeProductFilters() {
     });
 }
 
+// The groups come from the panel (Galerías) through the Worker; without groups, or without the Worker, the gallery stays as it is.
+async function initializeGalleryFilters() {
+    const gallery = document.querySelector('[data-gallery]');
+    const api = document.getElementById('product-catalog')?.dataset.api;
+    if (!gallery || !api) return;
+    const photos = Array.from(gallery.querySelectorAll('[data-image-path]'));
+    let groups = [];
+    try {
+        const response = await fetch(`${api}/api/gallery/${encodeURIComponent(gallery.dataset.gallery)}`, { signal: AbortSignal.timeout(5000) });
+        groups = response.ok ? (await response.json()).groups : [];
+    } catch {
+        return;
+    }
+    // Only groups with a photo still on the page; a photo removed in Pages CMS may still be in a group.
+    groups = (Array.isArray(groups) ? groups : []).filter(group => typeof group?.label === 'string' && Array.isArray(group.images) && photos.some(photo => group.images.includes(photo.dataset.imagePath)));
+    if (groups.length === 0) return;
+    const controls = gallery.querySelector('[data-gallery-filters]');
+    addFilterButtons(controls, [[null, 'Todo'], ...groups.map(group => [group.images, group.label])], images => {
+        photos.forEach(photo => { photo.hidden = images !== null && !images.includes(photo.dataset.imagePath); });
+    });
+    controls.hidden = false;
+}
+
 function initializeImageModal() {
     const modal = document.getElementById('image-modal');
     const image = document.getElementById('modal-image');
@@ -645,7 +673,7 @@ function initializeImageModal() {
     const nextButton = document.getElementById('modal-next');
     if (!(modal instanceof HTMLDialogElement) || !image) return;
 
-    // The modal steps through the photos of the gallery that was clicked.
+    // The modal steps through the photos of the gallery that was clicked, only those its filter is showing.
     let photos = [];
     let index = 0;
     const show = newIndex => {
@@ -657,7 +685,7 @@ function initializeImageModal() {
 
     document.querySelectorAll('[data-image-src]').forEach(button => {
         button.addEventListener('click', () => {
-            photos = Array.from(button.parentElement.querySelectorAll('[data-image-src]'));
+            photos = Array.from(button.parentElement.querySelectorAll('[data-image-src]:not([hidden])'));
             prevButton.hidden = nextButton.hidden = photos.length < 2;
             show(photos.indexOf(button));
             modal.showModal();
@@ -847,6 +875,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initializeThemeToggle();
     initializeTranslation();
     initializeProductFilters();
+    initializeGalleryFilters();
     initializeImageModal();
     initializeBuyBar();
     updateCartBadge();

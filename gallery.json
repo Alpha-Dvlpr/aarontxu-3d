@@ -1,0 +1,5 @@
+---
+layout: null
+permalink: /gallery.json
+---
+{% comment %}Lo lee el Worker para los grupos de la galería del panel: las fotos de cada producto, en el orden de su ficha, también de los no disponibles.{% endcomment %}{% assign products = site.products | sort: "product_id" | where_exp: "product", "product.images.size > 0" %}{ {% for product in products %}{{ product.product_id | jsonify }}: { "name": {{ product.title | default: product.category.name | jsonify }}, "images": {{ product.images | jsonify }} }{% unless forloop.last %}, {% endunless %}{% endfor %} }

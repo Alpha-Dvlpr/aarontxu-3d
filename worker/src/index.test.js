@@ -2,7 +2,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import worker, { allocateOrderNumber, applyDiscounts, assignFigureNumbers, buildSale, discountTargets, duplicateCustomer, formatOrderNumber, orderPrefix, parseCustomer, parseDiscount, parseExpense, parseRecovery, priceOrder, purgeExpired } from './index.js';
+import worker, { allocateOrderNumber, applyDiscounts, assignFigureNumbers, buildSale, discountTargets, duplicateCustomer, formatOrderNumber, orderPrefix, parseCustomer, parseDiscount, parseExpense, parseGalleryGroup, parseRecovery, priceOrder, purgeExpired } from './index.js';
 
 // An in-memory SQLite with every migration, behind the few D1 methods the Worker uses.
 function sqliteDb() {
@@ -28,6 +28,20 @@ const catalog = {
     'PROD_01/1-persona': { name: 'Cabezón – 1 persona', price: 20, priceLabel: '', extras: {} },
     'PROD_01/mascota': { name: 'Cabezón – Mascota (por animal)', price: 20, priceLabel: '', extras: {} }
 };
+
+const gallery = { PROD_01: { name: 'Cabezón', images: ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg', '/img/PROD_01/3.jpg', '/img/PROD_01/4.jpg'] }, PROD_05: { name: 'Animales', images: ['/img/PROD_05/1.jpg'] } };
+
+describe('parseGalleryGroup', () => {
+    it('takes a name and some photos of the product page, each once', () => {
+        assert.deepEqual(parseGalleryGroup({ productId: 'PROD_01', label: ' 2 personas ', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/1.jpg'] }, gallery), { productId: 'PROD_01', label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/1.jpg'] });
+        for (const [body, error] of [[{ productId: 'PROD_99', label: 'x', images: ['/img/PROD_01/1.jpg'] }, 'invalid_gallery_product'], [{ productId: 'PROD_01', label: ' ', images: ['/img/PROD_01/1.jpg'] }, 'invalid_gallery_label'], [{ productId: 'PROD_01', label: 'x'.repeat(61), images: ['/img/PROD_01/1.jpg'] }, 'invalid_gallery_label'],
+            [{ productId: 'PROD_01', label: 'x', images: [] }, 'invalid_gallery_images'], [{ productId: 'PROD_01', label: 'x', images: ['/img/PROD_05/1.jpg'] }, 'invalid_gallery_images'], [{ productId: 'PROD_01', label: 'x', images: ['/img/PROD_01/1.jpg', '/img/PROD_01/1.jpg'] }, 'invalid_gallery_images']]) {
+            assert.throws(() => parseGalleryGroup(body, gallery), { message: error });
+        }
+        // Editing: the product is the saved group's, whatever the body says.
+        assert.equal(parseGalleryGroup({ productId: 'PROD_05', label: 'x', images: ['/img/PROD_01/2.jpg'] }, gallery, 'PROD_01').productId, 'PROD_01');
+    });
+});
 
 describe('assignFigureNumbers', () => {
     const used = { one: [...Array(31).keys()].map(n => n + 1).concat(40, 318), two: [1, 2, 3, 4, 5, 6, 50], car: [1, 2], pet: [1, 2, 3, 4, 5] };
@@ -266,7 +280,7 @@ describe('admin order deletion', () => {
     before(async () => {
         const { publicKey, privateKey } = await crypto.subtle.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
         const jwk = { ...await crypto.subtle.exportKey('jwk', publicKey), kid: 'k1', use: 'sig', alg: 'RS256' };
-        globalThis.fetch = async url => Response.json(String(url).includes('catalog') ? catalog : { keys: [jwk] });
+        globalThis.fetch = async url => Response.json(String(url).includes('gallery') ? gallery : String(url).includes('catalog') ? catalog : { keys: [jwk] });
         const unsigned = `${encode({ alg: 'RS256', kid: 'k1' })}.${encode({ aud: 'aud', iss: 'https://team.test', email: 'admin@test.com', exp: Date.now() / 1000 + 60 })}`;
         token = `${unsigned}.${Buffer.from(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privateKey, new TextEncoder().encode(unsigned))).toString('base64url')}`;
     });
@@ -473,7 +487,7 @@ describe('admin order deletion', () => {
     });
     it('serves the admin home and orders pages only with a valid Access token', async () => {
         const page = (path, headers = {}) => worker.fetch(new Request(`${origin}${path}`, { headers }), env);
-        const paths = ['/admin', '/admin/orders', '/admin/sales', '/admin/customers', '/admin/expenses', '/admin/amortization', '/admin/discounts'];
+        const paths = ['/admin', '/admin/orders', '/admin/sales', '/admin/customers', '/admin/expenses', '/admin/amortization', '/admin/discounts', '/admin/gallery'];
         for (const path of paths) assert.equal((await page(path)).status, 401);
         const [home, orders, ...others] = await Promise.all(paths.map(async path => (await page(path, { 'cf-access-jwt-assertion': token })).text()));
         for (const path of paths.slice(2)) assert.match(home, new RegExp(`href="${path.replaceAll('/', '\\/')}"`));
@@ -491,6 +505,55 @@ describe('admin order deletion', () => {
         assert.match(others[0], /#merge-fields\{margin-top:1\.5rem\}/);
         // Each page's inline script must parse.
         for (const html of [home, orders, ...others]) new Function(html.split('<script>').pop().split('</script>')[0]);
+    });
+    it('offers to add the shipping to the expenses as «Envío» of today, in the payday month, only when accepted', async () => {
+        const html = await (await worker.fetch(new Request(`${origin}/admin/sales`, { headers: { 'cf-access-jwt-assertion': token } }), env)).text();
+        const source = html.match(/async function offerShippingExpense[^\n]*/)[0];
+        const run = async (cents, accept, today, fail = false) => {
+            const sent = [], RealDate = Date;
+            globalThis.Date = class extends RealDate { constructor(...args) { super(...(args.length ? args : [`${today}T12:00:00Z`])); } };
+            try {
+                const offer = new Function('confirm', 'api', 'money', `${source}; return offerShippingExpense;`)(() => accept, async (path, options) => { if (fail) throw new Error('caído'); sent.push([path, JSON.parse(options.body)]); }, value => `${value} €`);
+                return { error: await offer(cents), sent };
+            } finally { globalThis.Date = RealDate; }
+        };
+        assert.deepEqual(await run(564, true, '2026-12-20'), { error: '', sent: [['/api/admin/expenses', { name: 'Envío 20/12/2026', type: 'shipping', quantity: 1, totalCents: 564, advances: [{ month: '2026-12', amountCents: 564 }] }]] });
+        // From day 27 it counts for the next month, also across the year.
+        assert.equal((await run(500, true, '2026-12-28')).sent[0][1].advances[0].month, '2027-01');
+        assert.equal((await run(500, true, '2027-03-05')).sent[0][1].name, 'Envío 05/03/2027');
+        assert.deepEqual(await run(500, false, '2026-12-20'), { error: '', sent: [] });
+        assert.deepEqual(await run(0, true, '2026-12-20'), { error: '', sent: [] });
+        assert.match((await run(500, true, '2026-12-20', true)).error, /La venta se ha guardado, pero el envío no se ha añadido a Gastos: caído/);
+    });
+    it('groups the photos of a product, each photo in one group only, and gives the web only the groups with photos', async () => {
+        const DB = sqliteDb();
+        const send = async (path, method = 'GET', body) => worker.fetch(new Request(`${origin}${path}`, { method, body: body && JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, CATALOG_URL: 'https://shop.test/catalog.json', DB });
+        const create = (label, images, productId = 'PROD_01') => send('/api/admin/gallery', 'POST', { productId, label, images });
+        const one = await create('1 persona', ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg']);
+        assert.equal(one.status, 201);
+        const { id } = await one.json();
+        const taken = await create('2 personas', ['/img/PROD_01/2.jpg', '/img/PROD_01/3.jpg']);
+        assert.equal(taken.status, 409);
+        assert.match((await taken.json()).error, /2\.jpg \(en «1 persona»\)/);
+        assert.equal((await create('1 PERSONA', ['/img/PROD_01/3.jpg'])).status, 409);
+        assert.equal((await create('2 personas', ['/img/PROD_01/3.jpg'])).status, 201);
+        // The same name in another product is fine.
+        assert.equal((await create('1 persona', ['/img/PROD_05/1.jpg'], 'PROD_05')).status, 201);
+        const list = await (await send('/api/admin/gallery')).json();
+        assert.equal(list.site, 'https://shop.test');
+        assert.deepEqual(list.products, gallery);
+        assert.deepEqual(list.groups.map(group => [group.product_id, group.label, group.images]), [['PROD_01', '1 persona', ['/img/PROD_01/1.jpg', '/img/PROD_01/2.jpg']], ['PROD_01', '2 personas', ['/img/PROD_01/3.jpg']], ['PROD_05', '1 persona', ['/img/PROD_05/1.jpg']]]);
+        // Editing replaces the photos, so 2.jpg is free again for the other group.
+        assert.equal((await send(`/api/admin/gallery/${id}`, 'PATCH', { label: '1 persona', images: ['/img/PROD_01/1.jpg'] })).status, 200);
+        assert.equal((await send(`/api/admin/gallery/${id + 1}`, 'PATCH', { label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'] })).status, 200);
+        assert.equal((await send(`/api/admin/gallery/${id}`, 'PATCH', { label: '2 personas', images: ['/img/PROD_01/1.jpg'] })).status, 409);
+        const web = await worker.fetch(new Request(`${origin}/api/gallery/PROD_01`), { ...env, DB });
+        assert.equal(web.headers.get('cache-control'), 'public, max-age=60');
+        assert.deepEqual((await web.json()).groups, [{ label: '1 persona', images: ['/img/PROD_01/1.jpg'] }, { label: '2 personas', images: ['/img/PROD_01/3.jpg', '/img/PROD_01/2.jpg'] }]);
+        assert.equal((await send(`/api/admin/gallery/${id}`, 'DELETE')).status, 200);
+        assert.equal((await send(`/api/admin/gallery/${id}`, 'DELETE')).status, 404);
+        assert.equal(DB.raw.prepare("SELECT COUNT(*) AS n FROM gallery_images WHERE image = '/img/PROD_01/1.jpg'").get().n, 0);
+        assert.deepEqual((await (await worker.fetch(new Request(`${origin}/api/gallery/PROD_07`), { ...env, DB })).json()).groups, []);
     });
     it('creates a discount per product in all its options, without overlaps, shows only the active ones to the web and keeps the past ones', async () => {
         const DB = sqliteDb(), day = offset => { const date = new Date(); date.setUTCDate(date.getUTCDate() + offset); return date.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' }); };
