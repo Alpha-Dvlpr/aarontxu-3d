@@ -2,7 +2,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import worker, { allocateOrderNumber, assignFigureNumbers, buildSale, duplicateCustomer, formatOrderNumber, orderPrefix, parseCustomer, parseExpense, parseRecovery, priceOrder, purgeExpired } from './index.js';
+import worker, { allocateOrderNumber, applyDiscounts, assignFigureNumbers, buildSale, discountTargets, duplicateCustomer, formatOrderNumber, orderPrefix, parseCustomer, parseDiscount, parseExpense, parseRecovery, priceOrder, purgeExpired } from './index.js';
 
 // An in-memory SQLite with every migration, behind the few D1 methods the Worker uses.
 function sqliteDb() {
@@ -219,6 +219,29 @@ describe('buildSale', () => {
     it('rejects invalid dates, statuses, amounts, products and a missing customer', () => {
         for (const changes of [{ deadline: '2026-13-45' }, { deadline: '' }, { customerId: undefined }, { customerId: null }, { date: '2026-02-30' }, { date: '30/10/2026' }, { status: 'pending' }, { paidCents: -1 }, { shippingCents: 4.5 }, { customerId: '3' }, { items: [] }, { items: [{ id: 'PROD_42', quantity: 1 }] }, { items: [{ id: 'PROD_01', quantity: 1, unitCents: -5 }] }]) {
             assert.throws(() => buildSale(sale(changes), catalog), JSON.stringify(changes));
+        }
+    });
+});
+
+describe('discounts', () => {
+    it('can lower products and options with a price and their paid extras, never «a consultar»', () => {
+        assert.deepEqual(discountTargets({ ...catalog, PROD_09: { name: 'Retirado', price: 31, unavailable: true, extras: {} } }).map(({ key, cents }) => key + '=' + cents), ['PROD_01=2000', 'PROD_01:vehiculo=500', 'PROD_03/2-personas=3500', 'PROD_01/1-persona=2000', 'PROD_01/mascota=2000']);
+        assert.equal(discountTargets(catalog)[1].name, 'Funko (extra: vehículo grande)');
+    });
+    it('applies to the entry or the extra, on a copy, and never raises a price', () => {
+        const discounted = applyDiscounts(catalog, [{ target: 'PROD_01/1-persona', price_cents: 1500 }, { target: 'PROD_01:vehiculo', price_cents: 400 }, { target: 'PROD_01/mascota', price_cents: 2500 }, { target: 'PROD_77', price_cents: 1 }, { target: 'PROD_01:nada', price_cents: 1 }]);
+        assert.equal(discounted['PROD_01/1-persona'].price, 15);
+        assert.equal(discounted.PROD_01.extras.vehiculo.price, 4);
+        assert.equal(discounted['PROD_01/mascota'].price, 20);
+        assert.equal(catalog['PROD_01/1-persona'].price, 20);
+        assert.equal(priceOrder([{ id: 'PROD_01:vehiculo', quantity: 1 }], discounted).totalCents, 2400);
+    });
+    it('needs a known product, a lower price and dates from today on', () => {
+        const valid = { target: 'PROD_01/1-persona', priceCents: 1500, startsOn: '2026-12-20', endsOn: '2026-12-31' };
+        assert.deepEqual(parseDiscount(valid, catalog, '2026-12-20'), { target: 'PROD_01/1-persona', name: 'Cabezón – 1 persona', priceCents: 1500, regularCents: 2000, startsOn: '2026-12-20', endsOn: '2026-12-31' });
+        for (const [change, error] of [[{ target: 'PROD_02' }, 'invalid_discount_target'], [{ target: 'PROD_99' }, 'invalid_discount_target'], [{ priceCents: 2000 }, 'invalid_discount_price'], [{ priceCents: -1 }, 'invalid_discount_price'], [{ priceCents: 15.5 }, 'invalid_discount_price'],
+            [{ startsOn: '2026-12-19' }, 'invalid_discount_dates'], [{ endsOn: '2026-12-19' }, 'invalid_discount_dates'], [{ endsOn: '2026-02-30' }, 'invalid_discount_dates']]) {
+            assert.throws(() => parseDiscount({ ...valid, ...change }, catalog, '2026-12-20'), { message: error });
         }
     });
 });
@@ -445,7 +468,7 @@ describe('admin order deletion', () => {
     });
     it('serves the admin home and orders pages only with a valid Access token', async () => {
         const page = (path, headers = {}) => worker.fetch(new Request(`${origin}${path}`, { headers }), env);
-        const paths = ['/admin', '/admin/orders', '/admin/sales', '/admin/customers', '/admin/expenses', '/admin/amortization'];
+        const paths = ['/admin', '/admin/orders', '/admin/sales', '/admin/customers', '/admin/expenses', '/admin/amortization', '/admin/discounts'];
         for (const path of paths) assert.equal((await page(path)).status, 401);
         const [home, orders, ...others] = await Promise.all(paths.map(async path => (await page(path, { 'cf-access-jwt-assertion': token })).text()));
         for (const path of paths.slice(2)) assert.match(home, new RegExp(`href="${path.replaceAll('/', '\\/')}"`));
@@ -463,5 +486,33 @@ describe('admin order deletion', () => {
         assert.match(others[0], /#merge-fields\{margin-top:1\.5rem\}/);
         // Each page's inline script must parse.
         for (const html of [home, orders, ...others]) new Function(html.split('<script>').pop().split('</script>')[0]);
+    });
+    it('creates discounts without overlaps, shows only the active ones to the web and keeps the past ones', async () => {
+        const DB = sqliteDb(), day = offset => { const date = new Date(); date.setUTCDate(date.getUTCDate() + offset); return date.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' }); };
+        const send = async (path, method = 'GET', body) => worker.fetch(new Request(`${origin}${path}`, { method, body: body && JSON.stringify(body), headers: { origin, 'content-type': 'application/json', 'cf-access-jwt-assertion': token } }), { ...env, CATALOG_URL: 'https://shop.test/catalog.json', DB });
+        const create = (target, priceCents, startsOn, endsOn) => send('/api/admin/discounts', 'POST', { target, priceCents, startsOn, endsOn });
+        assert.equal((await create('PROD_01/1-persona', 1500, day(0), day(6))).status, 201);
+        // Same product on a day already taken: refused; right after it: fine.
+        assert.equal((await create('PROD_01/1-persona', 1000, day(6), day(10))).status, 409);
+        assert.equal((await create('PROD_01/1-persona', 1000, day(7), day(10))).status, 201);
+        assert.equal((await create('PROD_01:vehiculo', 400, day(0), day(0))).status, 201);
+        const tooHigh = await create('PROD_01/mascota', 2000, day(0), day(1));
+        assert.equal(tooHigh.status, 400);
+        assert.match((await tooHigh.json()).error, /menor que el precio normal/);
+        DB.raw.exec(`INSERT INTO discounts (id, target, name, price_cents, regular_cents, starts_on, ends_on) VALUES (99, 'PROD_01/mascota', 'Cabezón – Mascota (por animal)', 1500, 2000, '${day(-10)}', '${day(-1)}')`);
+        const web = await worker.fetch(new Request(`${origin}/api/discounts`), { ...env, DB });
+        assert.equal(web.headers.get('cache-control'), 'public, max-age=60');
+        assert.deepEqual((await web.json()).discounts, { 'PROD_01/1-persona': { price: 15, until: day(6) }, 'PROD_01:vehiculo': { price: 4, until: day(0) } });
+        const list = await (await send('/api/admin/discounts')).json();
+        assert.equal(list.today, day(0));
+        assert.equal(list.discounts.length, 4);
+        assert.equal(list.targets.length, 5);
+        // A new sale starts from today's price.
+        assert.equal((await (await send('/api/admin/catalog')).json()).catalog['PROD_01/1-persona'].price, 15);
+        const summary = await (await send('/api/admin/summary')).json();
+        assert.deepEqual([summary.discounts_active, summary.discounts_scheduled], [2, 1]);
+        assert.equal((await send('/api/admin/discounts/99', 'DELETE')).status, 409);
+        assert.equal((await send('/api/admin/discounts/1', 'DELETE')).status, 200);
+        assert.equal((await send('/api/admin/discounts/1', 'DELETE')).status, 404);
     });
 });

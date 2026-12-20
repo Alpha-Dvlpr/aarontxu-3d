@@ -35,6 +35,8 @@ Con opciones, el precio, la cantidad y el botón esperan a que se elija una; cad
         <p class="text-2xl font-bold text-ink">{% if product.price_label %}{{ product.price_label | escape }}{% else %}<span class="text-sm font-medium text-muted">Precio:</span> <span data-product-price-output>{{ price_euros }},{% if price_cents < 10 %}0{% endif %}{{ price_cents }} €</span>{% endif %}</p>
         {% include product-extras.html extras=product.extras %}
         {% endif %}
+        {% comment %}script.js la rellena mientras dure un descuento del panel: hasta cuándo y el precio normal de después.{% endcomment %}
+        <p class="w-full text-sm text-muted" data-discount-note hidden></p>
     </div>
     <div class="flex flex-wrap items-center gap-3">
         <div{% if product.options %} hidden{% endif %} data-quantity-group>

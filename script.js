@@ -72,9 +72,32 @@ function readStoredCart() {
     }
 }
 
-function readCatalog() {
+// Discounts live in the Worker, because the page is static: { "PROD_XX[/option][:extra]": { price, until } }.
+// Until they arrive, or if they never do, the page shows the normal prices; the Worker prices the order either way.
+let discounts = {};
+
+async function loadDiscounts() {
+    const api = document.getElementById('product-catalog')?.dataset.api;
+    if (!api || !document.querySelector('[data-product-card], #cart-page')) return false;
     try {
-        return JSON.parse(document.getElementById('product-catalog')?.textContent || 'null');
+        const response = await fetch(`${api}/api/discounts`, { signal: AbortSignal.timeout(5000) });
+        const result = response.ok ? await response.json() : null;
+        discounts = Object.fromEntries(Object.entries(result?.discounts || {}).filter(([, discount]) => Number.isFinite(discount?.price) && /^\d{4}-\d{2}-\d{2}$/.test(discount.until)));
+    } catch {}
+    return Object.keys(discounts).length > 0;
+}
+
+function readCatalog(withDiscounts = true) {
+    try {
+        const catalog = JSON.parse(document.getElementById('product-catalog')?.textContent || 'null');
+        // Like the Worker: a discount never raises a price.
+        for (const [target, { price }] of Object.entries(catalog && withDiscounts ? discounts : {})) {
+            const [key, extraId] = target.split(':');
+            const entry = Object.hasOwn(catalog, key) ? catalog[key] : null;
+            const priced = extraId === undefined ? entry : entry && Object.hasOwn(entry.extras, extraId) ? entry.extras[extraId] : null;
+            if (priced) priced.price = Math.min(Number(priced.price), price);
+        }
+        return catalog;
     } catch {
         return null;
     }
@@ -165,16 +188,42 @@ function initializeProductCart() {
         });
 
         const priceOutput = card.querySelector('[data-product-price-output]');
+        const discountNote = card.querySelector('[data-discount-note]');
+        const optionSelect = card.querySelector('[data-product-option]');
+        const baseId = card.dataset.productId;
         const checkedExtras = () => Array.from(card.querySelectorAll('[data-product-extra]:checked'));
-        const unitPrice = () => checkedExtras().reduce((sum, extra) => sum + Number(extra.dataset.extraPrice), Number(card.dataset.productPrice));
-        card.querySelectorAll('[data-product-extra]').forEach(extra => extra.addEventListener('change', () => {
+        const lineId = () => [card.dataset.productId, ...checkedExtras().map(extra => extra.value)].join(':');
+        // From the catalog, so it includes the discounts; the data-* prices are only a fallback.
+        const unitPrice = () => applyCatalog({ id: lineId() }, readCatalog())?.price ?? checkedExtras().reduce((sum, extra) => sum + Number(extra.dataset.extraPrice), Number(card.dataset.productPrice));
+        // While a discount lasts, the note says until when and the normal price afterwards; with two (option and extra), the first to end.
+        const showPrice = () => {
             if (priceOutput) priceOutput.textContent = formatCurrency(unitPrice());
-        }));
+            if (!discountNote) return;
+            const [entry, ...extraIds] = lineId().split(':');
+            const until = [entry, ...extraIds.map(id => `${entry}:${id}`)].map(target => discounts[target]?.until).filter(Boolean).sort()[0];
+            const regular = applyCatalog({ id: lineId() }, readCatalog(false))?.price;
+            discountNote.hidden = !(until && regular > unitPrice());
+            if (!discountNote.hidden) discountNote.textContent = `Precio hasta el ${new Date(`${until}T12:00:00`).toLocaleDateString('es-ES', { day: 'numeric', month: 'long' })}. Después, ${formatCurrency(regular)}.`;
+        };
+        card.querySelectorAll('[data-product-extra]').forEach(extra => extra.addEventListener('change', showPrice));
+        // The option and extra labels were written with the normal prices.
+        window.addEventListener('discounts-loaded', () => {
+            const catalog = readCatalog();
+            card.querySelectorAll('[data-product-option] option[value]:not([value=""])').forEach(option => {
+                const price = catalog?.[`${baseId}/${option.value}`]?.price;
+                if (Number.isFinite(price)) option.textContent = option.textContent.replace(/\([^()]*\)$/, `(${formatCurrency(price)})`);
+            });
+            card.querySelectorAll('[data-product-extra]').forEach(extra => {
+                const group = extra.closest('[data-option-extras]');
+                const price = catalog?.[group ? `${baseId}/${group.dataset.optionExtras}` : baseId]?.extras[extra.value]?.price;
+                const label = extra.nextElementSibling;
+                if (price > 0 && label) label.textContent = label.textContent.replace(/\(\+[^()]*\)$/, `(+${formatCurrency(price)})`);
+            });
+            if (!optionSelect || optionSelect.value) showPrice();
+        });
 
         // Products with options: each option is its own catalog entry («PROD_XX/option»), so the card takes its id, name, price and image.
-        const optionSelect = card.querySelector('[data-product-option]');
         if (optionSelect) {
-            const baseId = card.dataset.productId;
             const applyOption = () => {
                 const option = optionSelect.selectedOptions[0];
                 if (!option || !option.value) return;
@@ -191,7 +240,7 @@ function initializeProductCart() {
                 card.querySelector('[data-quantity-group]').hidden = false;
                 addButton.disabled = false;
                 priceOutput.classList.remove('text-lg');
-                priceOutput.textContent = formatCurrency(unitPrice());
+                showPrice();
             };
             optionSelect.addEventListener('change', applyOption);
             applyOption(); // The browser may restore the choice when going back to the page.
@@ -489,6 +538,7 @@ function initializeCartPage() {
     window.addEventListener('storage', event => {
         if (event.key === CART_STORAGE_KEY) render();
     });
+    window.addEventListener('discounts-loaded', () => render());
 }
 
 function initializeThemeToggle() {
@@ -786,7 +836,11 @@ function initializeNfcGuide() {
     render();
 }
 
+// Started before DOMContentLoaded (the script is deferred, so the page is already parsed); the listeners are in place before it resolves.
+const discountsLoaded = loadDiscounts();
+
 document.addEventListener('DOMContentLoaded', () => {
+    discountsLoaded.then(found => { if (found) window.dispatchEvent(new Event('discounts-loaded')); });
     initializeNfcGuide();
     initializeBackLink();
     initializeBackToTop();
