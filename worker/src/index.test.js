@@ -2,7 +2,7 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import worker, { allocateOrderNumber, applyDiscounts, assignFigureNumbers, buildSale, discountTargets, duplicateCustomer, formatOrderNumber, orderPrefix, parseCustomer, parseDiscount, parseExpense, parseGalleryGroup, parseRecovery, priceOrder, purgeExpired } from './index.js';
+import worker, { allocateOrderNumber, applyDiscounts, assignFigureNumbers, buildSale, discountTargets, duplicateCustomer, formatOrderNumber, orderPrefix, parseCustomer, parseDiscount, parseExpense, parseGalleryGroup, parseNotice, parseRecovery, priceOrder, purgeExpired } from './index.js';
 
 // An in-memory SQLite with every migration, behind the few D1 methods the Worker uses.
 function sqliteDb() {
@@ -265,6 +265,30 @@ describe('discounts', () => {
             [{ startsOn: '2026-12-19' }, 'invalid_discount_dates'], [{ endsOn: '2026-12-19' }, 'invalid_discount_dates'], [{ endsOn: '2026-02-30' }, 'invalid_discount_dates']]) {
             assert.throws(() => parseDiscount({ ...valid, ...change }, catalog, '2026-12-20'), { message: error });
         }
+    });
+});
+
+describe('notices', () => {
+    it('needs a text of up to 500 characters and dates from today on; sales stay open unless asked', () => {
+        const valid = { message: '  Cerrado por vacaciones  ', startsOn: '2026-12-21', endsOn: '2027-01-06' };
+        assert.deepEqual(parseNotice(valid, '2026-12-21'), { message: 'Cerrado por vacaciones', startsOn: '2026-12-21', endsOn: '2027-01-06', closeSales: 0 });
+        assert.equal(parseNotice({ ...valid, closeSales: true }, '2026-12-21').closeSales, 1);
+        for (const [change, error] of [[{ message: '   ' }, 'invalid_notice_message'], [{ message: 'x'.repeat(501) }, 'invalid_notice_message'], [{ message: 5 }, 'invalid_notice_message'],
+            [{ startsOn: '2026-12-20' }, 'invalid_notice_dates'], [{ endsOn: '2026-12-20' }, 'invalid_notice_dates'], [{ endsOn: '2027-02-30' }, 'invalid_notice_dates']]) {
+            assert.throws(() => parseNotice({ ...valid, ...change }, '2026-12-21'), { message: error });
+        }
+    });
+    it('shows today\'s notices and, while one closes sales, refuses web orders before checking anything else', async () => {
+        const origin = 'https://shop.test', env = { ALLOWED_ORIGIN: origin, TURNSTILE_SECRET: 'secret' }, DB = sqliteDb(), today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
+        const notices = async () => (await worker.fetch(new Request(`${origin}/api/notices`), { ...env, DB })).json();
+        const order = () => worker.fetch(new Request(`${origin}/api/orders`, { method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ lines: [{ id: 'PROD_01', quantity: 1 }], requestKey: crypto.randomUUID(), accessKey: 'a'.repeat(64) }) }), { ...env, DB });
+        DB.raw.prepare("INSERT INTO notices (message, starts_on, ends_on, close_sales) VALUES ('Ayer', '2000-01-01', '2000-01-02', 1), ('Hoy', ?, ?, 0)").run(today, today);
+        assert.deepEqual(await notices(), { notices: [{ message: 'Hoy' }], salesClosed: false });
+        DB.raw.prepare("INSERT INTO notices (message, starts_on, ends_on, close_sales) VALUES ('Vacaciones', ?, '2999-12-31', 1)").run(today);
+        assert.deepEqual(await notices(), { notices: [{ message: 'Hoy' }, { message: 'Vacaciones' }], salesClosed: true });
+        const refused = await order();
+        assert.equal(refused.status, 409);
+        assert.match((await refused.json()).error, /no se aceptan pedidos/);
     });
 });
 

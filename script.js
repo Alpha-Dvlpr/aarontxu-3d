@@ -1,6 +1,7 @@
 const CART_STORAGE_KEY = 'aarontxu-3d-cart-v1';
 const ORDER_REQUEST_STORAGE_KEY = 'aarontxu-3d-order-request-v1';
 const NO_PUBLISH_STORAGE_KEY = 'aarontxu-3d-no-publish';
+const DISMISSED_NOTICES_STORAGE_KEY = 'aarontxu-3d-dismissed-notices';
 const MAX_QUANTITY = 99;
 
 function localOrderRequest(fingerprint) {
@@ -85,6 +86,54 @@ async function loadDiscounts() {
         discounts = Object.fromEntries(Object.entries(result?.discounts || {}).filter(([, discount]) => Number.isFinite(discount?.price) && /^\d{4}-\d{2}-\d{2}$/.test(discount.until)));
     } catch {}
     return Object.keys(discounts).length > 0;
+}
+
+// Notices from the panel, on every page. salesClosed only turns off the cart's order button; the Worker refuses the order anyway.
+// If they never arrive, the page works as usual.
+let salesClosed = false;
+
+async function loadNotices() {
+    const api = document.getElementById('product-catalog')?.dataset.api;
+    const box = document.getElementById('site-notices');
+    if (!api || !box) return false;
+    try {
+        const response = await fetch(`${api}/api/notices`, { signal: AbortSignal.timeout(5000) });
+        const result = response.ok ? await response.json() : null;
+        const messages = (Array.isArray(result?.notices) ? result.notices : []).map(notice => notice?.message).filter(message => typeof message === 'string' && message);
+        // Closed notices are remembered by their text, so a new or edited one shows again; only today's are kept.
+        let dismissed = [];
+        try { dismissed = JSON.parse(localStorage.getItem(DISMISSED_NOTICES_STORAGE_KEY) || '[]').filter(message => messages.includes(message)); } catch {}
+        const saveDismissed = () => { try { localStorage.setItem(DISMISSED_NOTICES_STORAGE_KEY, JSON.stringify(dismissed)); } catch {} };
+        saveDismissed();
+        box.replaceChildren(...messages.filter(message => !dismissed.includes(message)).map(message => {
+            const row = document.createElement('div');
+            row.className = 'mx-auto flex max-w-5xl items-center gap-2 px-4 py-1';
+            const paragraph = document.createElement('p');
+            paragraph.className = 'flex-1 whitespace-pre-line py-2 pl-11 text-center text-sm font-medium leading-relaxed text-ink';
+            paragraph.textContent = message;
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'grid h-11 w-11 shrink-0 place-items-center rounded-full text-ink transition hover:bg-ink/10';
+            close.setAttribute('aria-label', 'Cerrar aviso');
+            close.title = 'Cerrar aviso';
+            close.innerHTML = '<svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+            close.addEventListener('click', () => {
+                dismissed.push(message);
+                saveDismissed();
+                // Keyboard focus goes to the next notice, or to the page if it was the last one.
+                const next = row.nextElementSibling || row.previousElementSibling;
+                row.remove();
+                box.hidden = !box.children.length;
+                if (next) next.querySelector('button').focus();
+                else document.getElementById('main-content')?.focus();
+            });
+            row.append(paragraph, close);
+            return row;
+        }));
+        box.hidden = box.children.length === 0;
+        salesClosed = result?.salesClosed === true;
+    } catch {}
+    return salesClosed;
 }
 
 function readCatalog(withDiscounts = true) {
@@ -419,12 +468,8 @@ function initializeCartPage() {
         totalLabel.textContent = hasQuoteItems && !allQuoted ? 'Subtotal estimado:' : 'Total:';
         quoteNote.hidden = !hasQuoteItems;
         totalOutput.textContent = allQuoted ? 'A consultar' : formatCurrency(total);
-        if (cart.length > 0) {
-            orderLink.disabled = false;
-            orderLink.textContent = 'Crear orden de compra';
-        } else {
-            orderLink.disabled = true;
-        }
+        orderLink.disabled = cart.length === 0 || salesClosed;
+        orderLink.textContent = salesClosed ? 'Pedidos cerrados por ahora' : 'Crear orden de compra';
 
         if (focusKey) (cartPage.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`) || title).focus();
     };
@@ -464,7 +509,7 @@ function initializeCartPage() {
     orderLink.disabled = true;
     let creatingOrder = false;
     orderLink.addEventListener('click', async () => {
-        if (creatingOrder || currentCart.length === 0) return;
+        if (creatingOrder || currentCart.length === 0 || salesClosed) return;
         if (!hasTurnstileSiteKey) {
             announce('La creación de órdenes no está disponible mientras se configura la verificación antispam.');
             return;
@@ -546,6 +591,7 @@ function initializeCartPage() {
         if (event.key === CART_STORAGE_KEY) render();
     });
     window.addEventListener('discounts-loaded', () => render());
+    window.addEventListener('sales-closed', () => render());
 }
 
 function initializeThemeToggle() {
@@ -880,9 +926,11 @@ function initializeNfcGuide() {
 
 // Started before DOMContentLoaded (the script is deferred, so the page is already parsed); the listeners are in place before it resolves.
 const discountsLoaded = loadDiscounts();
+const noticesLoaded = loadNotices();
 
 document.addEventListener('DOMContentLoaded', () => {
     discountsLoaded.then(found => { if (found) window.dispatchEvent(new Event('discounts-loaded')); });
+    noticesLoaded.then(closed => { if (closed) window.dispatchEvent(new Event('sales-closed')); });
     initializeNfcGuide();
     initializeBackLink();
     initializeBackToTop();

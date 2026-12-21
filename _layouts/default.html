@@ -100,6 +100,8 @@
         body { -webkit-font-smoothing: antialiased; }
         [hidden] { display: none !important; }
         :focus-visible { outline: 3px solid rgb(var(--brand)); outline-offset: 2px; }
+        /* main only takes focus by script (closing the last notice, the skip link): no outline around the whole page. */
+        #main-content:focus { outline: none; }
 
         @media (prefers-reduced-motion: reduce) {
             *, *::before, *::after {
@@ -152,9 +154,11 @@
             </div>
         </div>
     </header>
+    {% comment %}Avisos del panel (/admin/notices): script.js los pide al Worker y rellena esta franja.{% endcomment %}
+    <aside id="site-notices" class="w-full divide-y divide-line border-b border-line bg-warning-tint" aria-label="Aviso" hidden></aside>
     {% comment %}Sin JavaScript tampoco hay Tailwind (CDN), por eso el aviso lleva estilos en línea.{% endcomment %}
     <noscript><p style="margin:1rem;max-width:40rem;padding:1rem;border-radius:1rem;background:#ffedd5;color:#1d1d1f;font:16px/1.5 system-ui,sans-serif">Sin JavaScript no funcionan la cesta ni los filtros del catálogo. Puedes consultar o pedir lo que quieras por <a style="color:#9a3412;font-weight:600" href="{{ whatsapp_chip.destination | escape }}">WhatsApp</a>.</p></noscript>
-    <main id="main-content" class="{{ page.main_class | default: 'w-full max-w-5xl px-4 py-8 sm:py-12' }}">
+    <main id="main-content" tabindex="-1" class="{{ page.main_class | default: 'w-full max-w-5xl px-4 py-8 sm:py-12' }}">
         {{ content }}
     </main>
     <button id="scrollTopBtn" type="button" class="pointer-events-none fixed bottom-[max(1.5rem,env(safe-area-inset-bottom))] right-4 z-50 flex h-11 items-center gap-1 rounded-full bg-brand px-5 font-semibold text-brand-on opacity-0 shadow-lg transition hover:bg-brand-hover sm:right-6" aria-label="Volver arriba" inert><span aria-hidden="true">↑</span> Arriba</button>
